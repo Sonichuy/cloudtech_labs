@@ -1,0 +1,476 @@
+using System.Buffers.Binary;
+using System.Buffers.Text;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace DC.Compute;
+
+public sealed class SonichPowSolver : IPowSolver
+{
+    public const int TaskCount = 100;
+    public const int MaximumDifficultyBits = 24;
+    public const int MaximumWorkers = TaskCount;
+
+    private const long TelemetryFlushThreshold = 8_192;
+    private const long NoTelemetryFlushThreshold = 65_536;
+
+    public Task<PowResult> SolveAsync(
+        string seed,
+        int difficultyBits,
+        int workerCount,
+        IProgress<PowProgress>? progress,
+        CancellationToken cancellationToken,
+        PowTelemetry? telemetry = null)
+    {
+        if (!IsValidSeed(seed))
+            throw new ArgumentException("The seed must contain exactly six decimal digits (0–9).", nameof(seed));
+        if (difficultyBits is < 1 or > MaximumDifficultyBits)
+            throw new ArgumentOutOfRangeException(nameof(difficultyBits), "Difficulty must be between 1 and 24 bits.");
+        if (workerCount is < 1 or > MaximumWorkers)
+            throw new ArgumentOutOfRangeException(nameof(workerCount), "Worker count must be between 1 and 100.");
+
+        return Task.Run(
+            () => SolveCore(seed, difficultyBits, workerCount, progress, cancellationToken, telemetry),
+            cancellationToken);
+    }
+
+    private static bool IsValidSeed(string? seed)
+    {
+        if (seed is null || seed.Length != 6)
+            return false;
+
+        for (int i = 0; i < seed.Length; i++)
+        {
+            if (seed[i] is < '0' or > '9')
+                return false;
+        }
+
+        return true;
+    }
+
+    private static PowResult SolveCore(
+        string seed,
+        int difficultyBits,
+        int workerCount,
+        IProgress<PowProgress>? progress,
+        CancellationToken cancellationToken,
+        PowTelemetry? telemetry)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var tasks = new ChallengeState[TaskCount];
+        for (int taskId = 0; taskId < TaskCount; taskId++)
+            tasks[taskId] = new ChallengeState(seed, taskId);
+
+        var solutions = new PowSolution[TaskCount];
+        var shared = new SharedCounters();
+        int shift = 32 - difficultyBits;
+
+        ulong expectedAttempts = 1UL << difficultyBits;
+        ulong minChunk = difficultyBits <= 10 ? 64UL : 256UL;
+        ulong soloChunkSize = workerCount == 1
+            ? Math.Clamp(expectedAttempts / 4UL, minChunk, 65_536UL)
+            : Math.Clamp(expectedAttempts / 16UL, minChunk, 32_768UL);
+        ulong coopChunkSize = Math.Clamp(expectedAttempts / ((ulong)workerCount * 8UL), minChunk, 4_096UL);
+
+        using var internalCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        ExceptionDispatchInfo? workerError = null;
+
+        var elapsed = Stopwatch.StartNew();
+        telemetry?.Start();
+
+        var extraThreads = workerCount > 1 ? new Thread?[workerCount - 1] : Array.Empty<Thread?>();
+        try
+        {
+            void RunWorker(int workerIndex)
+            {
+                try
+                {
+                    WorkerLoop(
+                        workerIndex,
+                        workerCount,
+                        tasks,
+                        solutions,
+                        shared,
+                        shift,
+                        soloChunkSize,
+                        coopChunkSize,
+                        progress,
+                        telemetry,
+                        internalCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.CompareExchange(ref workerError, ExceptionDispatchInfo.Capture(ex), null);
+                    try { internalCts.Cancel(); } catch (ObjectDisposedException) { }
+                }
+            }
+
+            for (int i = 0; i < extraThreads.Length; i++)
+            {
+                int workerId = i + 1;
+                var thread = new Thread(() => RunWorker(workerId))
+                {
+                    IsBackground = true,
+                    Name = $"SonichHybridWorker-{workerId}"
+                };
+                thread.Start();
+                extraThreads[i] = thread;
+            }
+
+            RunWorker(0);
+        }
+        catch
+        {
+            try { internalCts.Cancel(); } catch (ObjectDisposedException) { }
+            throw;
+        }
+        finally
+        {
+            for (int i = 0; i < extraThreads.Length; i++)
+                extraThreads[i]?.Join();
+
+            elapsed.Stop();
+            telemetry?.Finish();
+        }
+
+        workerError?.Throw();
+        cancellationToken.ThrowIfCancellationRequested();
+
+        return new PowResult(
+            Array.AsReadOnly(solutions),
+            elapsed.Elapsed,
+            Volatile.Read(ref shared.State.Completed),
+            workerCount,
+            Volatile.Read(ref shared.State.TotalAttempts));
+    }
+
+    private static void WorkerLoop(
+        int workerId,
+        int workerCount,
+        ChallengeState[] tasks,
+        PowSolution[] solutions,
+        SharedCounters shared,
+        int shift,
+        ulong soloChunkSize,
+        ulong coopChunkSize,
+        IProgress<PowProgress>? progress,
+        PowTelemetry? telemetry,
+        CancellationToken token)
+    {
+        // Максимум 20 байт префикса + 20 цифр ulong = 40 байт.
+        Span<byte> buffer = stackalloc byte[48];
+        Span<byte> hash = stackalloc byte[32];
+
+        while (!token.IsCancellationRequested && Volatile.Read(ref shared.State.Completed) < TaskCount)
+        {
+            int taskId = SelectNextTask(workerId, tasks, shared);
+            if (taskId < 0)
+                break;
+
+            ChallengeState task = tasks[taskId];
+            if (Volatile.Read(ref task.State.Solved) != 0)
+                continue;
+
+            Interlocked.Increment(ref task.State.ActiveHelpers);
+
+            int lane = -1;
+            long unflushedAttempts = 0;
+
+            try
+            {
+                lane = telemetry?.BeginWork(taskId) ?? -1;
+                long flushThreshold = lane >= 0 ? TelemetryFlushThreshold : NoTelemetryFlushThreshold;
+
+                if (progress is not null && Volatile.Read(ref task.State.StartedReported) == 0)
+                {
+                    lock (task)
+                    {
+                        if (task.State.StartedReported == 0 && Volatile.Read(ref task.State.Solved) == 0)
+                        {
+                            Volatile.Write(ref task.State.StartedReported, 1);
+                            progress.Report(new PowProgress(
+                                taskId,
+                                null,
+                                Volatile.Read(ref shared.State.Completed),
+                                Volatile.Read(ref shared.State.TotalAttempts)));
+                        }
+                    }
+                }
+
+                task.Prefix.AsSpan().CopyTo(buffer);
+
+                while (Volatile.Read(ref task.State.Solved) == 0 && !token.IsCancellationRequested)
+                {
+                    bool cooperative = workerCount > 1 &&
+                        (Volatile.Read(ref task.State.ActiveHelpers) > 1 ||
+                         Volatile.Read(ref shared.State.NextFreshTask) >= TaskCount);
+
+                    ulong chunkSize = cooperative ? coopChunkSize : soloChunkSize;
+                    ulong checkMask = cooperative ? 511UL : 1023UL;
+
+                    if (!TryClaimNonceRange(task, chunkSize, out ulong startNonce, out ulong count))
+                        break;
+
+                    bool found = SearchRange(
+                        task,
+                        buffer,
+                        hash,
+                        startNonce,
+                        count,
+                        shift,
+                        checkMask,
+                        token,
+                        out ulong winningNonce,
+                        out long doneInChunk);
+
+                    unflushedAttempts += doneInChunk;
+
+                    if (found)
+                    {
+                        FlushCounters(taskId, lane, shared, telemetry, ref unflushedAttempts);
+
+                        if (Interlocked.CompareExchange(ref task.State.Solved, 1, 0) == 0)
+                        {
+                            var solution = new PowSolution(taskId, winningNonce);
+                            solutions[taskId] = solution;
+                            telemetry?.Solved(taskId);
+
+                            int recordedCompleted = Interlocked.Increment(ref shared.State.Completed);
+                            long recordedAttempts = Volatile.Read(ref shared.State.TotalAttempts);
+
+                            if (progress is not null)
+                            {
+                                lock (task)
+                                {
+                                    Volatile.Write(ref task.State.StartedReported, 1);
+                                    progress.Report(new PowProgress(taskId, solution, recordedCompleted, recordedAttempts));
+                                }
+                            }
+                        }
+                        break;
+                    }
+
+                    if (unflushedAttempts >= flushThreshold)
+                        FlushCounters(taskId, lane, shared, telemetry, ref unflushedAttempts);
+                }
+            }
+            finally
+            {
+                FlushCounters(taskId, lane, shared, telemetry, ref unflushedAttempts);
+                if (lane >= 0)
+                    telemetry?.EndWork(lane);
+                Interlocked.Decrement(ref task.State.ActiveHelpers);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void FlushCounters(
+        int taskId,
+        int lane,
+        SharedCounters shared,
+        PowTelemetry? telemetry,
+        ref long unflushedAttempts)
+    {
+        long attempts = unflushedAttempts;
+        if (attempts <= 0)
+            return;
+
+        unflushedAttempts = 0;
+        Interlocked.Add(ref shared.State.TotalAttempts, attempts);
+
+        if (lane >= 0)
+            telemetry?.AddAttempts(lane, taskId, attempts);
+    }
+
+    private static int SelectNextTask(int workerId, ChallengeState[] tasks, SharedCounters shared)
+    {
+        // Фаза 1: раздаём неначатые задачи по одной без конкуренции.
+        if (Volatile.Read(ref shared.State.NextFreshTask) < TaskCount)
+        {
+            int claimed = Interlocked.Increment(ref shared.State.NextFreshTask) - 1;
+            if (claimed < TaskCount)
+                return claimed;
+        }
+
+        // Фаза 2: кооперативный добор оставшихся задач с минимумом активных воркеров.
+        int start = (workerId * 7) % TaskCount;
+        int bestTask = -1;
+        int bestHelpers = int.MaxValue;
+
+        for (int offset = 0; offset < TaskCount; offset++)
+        {
+            int idx = start + offset;
+            if (idx >= TaskCount) idx -= TaskCount;
+
+            ChallengeState candidate = tasks[idx];
+            if (Volatile.Read(ref candidate.State.Solved) != 0 || Volatile.Read(ref candidate.State.Exhausted) != 0)
+                continue;
+
+            int helpers = Volatile.Read(ref candidate.State.ActiveHelpers);
+            if (helpers < bestHelpers)
+            {
+                bestHelpers = helpers;
+                bestTask = idx;
+                if (helpers == 0)
+                    break;
+            }
+        }
+
+        return bestTask;
+    }
+
+    private static bool TryClaimNonceRange(ChallengeState task, ulong chunkSize, out ulong startNonce, out ulong count)
+    {
+        while (true)
+        {
+            if (Volatile.Read(ref task.State.Exhausted) != 0)
+            {
+                startNonce = 0;
+                count = 0;
+                return false;
+            }
+
+            ulong current = Volatile.Read(ref task.State.NextNonce);
+            if (current == ulong.MaxValue)
+            {
+                if (Interlocked.CompareExchange(ref task.State.Exhausted, 1, 0) == 0)
+                {
+                    startNonce = ulong.MaxValue;
+                    count = 1UL;
+                    return true;
+                }
+
+                startNonce = 0;
+                count = 0;
+                return false;
+            }
+
+            ulong available = ulong.MaxValue - current;
+            ulong take = chunkSize < available ? chunkSize : available;
+            ulong next = current + take;
+
+            if (Interlocked.CompareExchange(ref task.State.NextNonce, next, current) == current)
+            {
+                startNonce = current;
+                count = take;
+                return true;
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static bool SearchRange(
+        ChallengeState task,
+        Span<byte> buffer,
+        Span<byte> hash,
+        ulong startNonce,
+        ulong count,
+        int shift,
+        ulong checkMask,
+        CancellationToken token,
+        out ulong winningNonce,
+        out long attempts)
+    {
+        int prefixLen = task.PrefixLength;
+
+        if (!Utf8Formatter.TryFormat(startNonce, buffer.Slice(prefixLen), out int digits))
+            throw new InvalidOperationException("Could not encode the nonce.");
+
+        int len = prefixLen + digits;
+        long done = 0;
+
+        for (ulong i = 0; i < count; i++)
+        {
+            if ((i & checkMask) == 0 && i != 0)
+            {
+                if (Volatile.Read(ref task.State.Solved) != 0 || token.IsCancellationRequested)
+                {
+                    winningNonce = 0;
+                    attempts = done;
+                    return false;
+                }
+            }
+
+            SHA256.TryHashData(buffer.Slice(0, len), hash, out _);
+            done++;
+
+            if ((BinaryPrimitives.ReadUInt32BigEndian(hash) >> shift) == 0)
+            {
+                winningNonce = startNonce + i;
+                attempts = done;
+                return true;
+            }
+
+            if (i + 1UL < count)
+            {
+                // Быстрый инкремент десятичного nonce прямо в UTF-8 буфере.
+                int pos = len - 1;
+                while (pos >= prefixLen && buffer[pos] == (byte)'9')
+                {
+                    buffer[pos] = (byte)'0';
+                    pos--;
+                }
+
+                if (pos >= prefixLen)
+                {
+                    buffer[pos]++;
+                }
+                else
+                {
+                    buffer[prefixLen] = (byte)'1';
+                    buffer[len] = (byte)'0';
+                    len++;
+                }
+            }
+        }
+
+        winningNonce = 0;
+        attempts = done;
+        return false;
+    }
+
+    private sealed class SharedCounters
+    {
+        public PaddedSharedState State;
+
+        [StructLayout(LayoutKind.Explicit, Size = 256)]
+        public struct PaddedSharedState
+        {
+            [FieldOffset(64)] public int NextFreshTask;
+            [FieldOffset(128)] public int Completed;
+            [FieldOffset(192)] public long TotalAttempts;
+        }
+    }
+
+    private sealed class ChallengeState
+    {
+        public readonly byte[] Prefix;
+        public readonly int PrefixLength;
+        public PaddedTaskState State;
+
+        public ChallengeState(string seed, int taskId)
+        {
+            Prefix = Encoding.UTF8.GetBytes(FormattableString.Invariant($"BSU-POW-1|{seed}|{taskId}|"));
+            PrefixLength = Prefix.Length;
+        }
+
+        [StructLayout(LayoutKind.Explicit, Size = 256)]
+        public struct PaddedTaskState
+        {
+            [FieldOffset(64)] public ulong NextNonce;
+            [FieldOffset(128)] public int Solved;
+            [FieldOffset(132)] public int StartedReported;
+            [FieldOffset(136)] public int Exhausted;
+            [FieldOffset(192)] public int ActiveHelpers;
+        }
+    }
+}
